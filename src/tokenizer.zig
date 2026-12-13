@@ -78,7 +78,7 @@ pub const Tokenizer = struct {
         self.state = new_state;
     }
 
-    pub fn nextToken(self: *Tokenizer) !Token {
+    pub fn nextToken(self: *Tokenizer) std.mem.Allocator.Error!Token {
         if (self.pos >= self.src.len) return .eof;
 
         return switch (self.state) {
