@@ -130,4 +130,17 @@ pub fn build(b: *std.Build) void {
     const run_c = b.addRunArtifact(c_exe);
     c_test_step.dependOn(&run_c.step);
     test_step.dependOn(&run_c.step);
+
+    // Official html5lib-tests tokenizer conformance runner
+    const h5_exe = b.addExecutable(.{
+        .name = "zhtml_html5lib_tokenizer",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/html5lib_tokenizer_runner.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "zhtml", .module = zhtml_mod }},
+        }),
+    });
+    const run_h5 = b.addRunArtifact(h5_exe);
+    b.step("test-html5lib", "Run official html5lib-tests tokenizer conformance suite").dependOn(&run_h5.step);
 }

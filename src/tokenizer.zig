@@ -212,7 +212,8 @@ pub const Tokenizer = struct {
                 return self.lexBogusComment();
             }
         } else if (next == '?') {
-            self.pos += 2;
+            // WHATWG §13.2.5.6: reconsume '?' in bogus comment state
+            self.pos += 1;
             return self.lexBogusComment();
         } else if (std.ascii.isAlphabetic(next)) {
             return self.lexStartTag();
@@ -238,31 +239,125 @@ pub const Tokenizer = struct {
     }
 
     fn lexComment(self: *Tokenizer) !Token {
+        // Exact WHATWG §13.2.5.42 – §13.2.5.51 Comment state machine.
         self.pos += 4; // skip `<!--`
-        // Abrupt closing: `<!-->` or `<!--->`
-        if (self.pos < self.src.len and self.src[self.pos] == '>') {
-            self.pos += 1;
-            return .{ .comment = "" };
-        }
-        if (self.startsWithAt(self.pos, "->")) {
-            self.pos += 2;
-            return .{ .comment = "" };
-        }
-        const start = self.pos;
+        var out: std.ArrayList(u8) = .empty;
+
+        const CState = enum {
+            start,
+            start_dash,
+            body,
+            lt,
+            lt_bang,
+            lt_bang_dash,
+            lt_bang_dash_dash,
+            end_dash,
+            end,
+            end_bang,
+        };
+        var st: CState = .start;
+
         while (self.pos < self.src.len) {
-            if (self.startsWithAt(self.pos, "-->")) {
-                const raw = self.src[start..self.pos];
-                self.pos += 3;
-                return .{ .comment = try self.replaceNul(raw) };
-            }
-            if (self.startsWithAt(self.pos, "--!>")) {
-                const raw = self.src[start..self.pos];
-                self.pos += 4;
-                return .{ .comment = try self.replaceNul(raw) };
-            }
+            const c = self.src[self.pos];
             self.pos += 1;
+            switch (st) {
+                .start => switch (c) {
+                    '-' => st = .start_dash,
+                    '>' => return .{ .comment = try out.toOwnedSlice(self.arena) },
+                    else => {
+                        self.pos -= 1;
+                        st = .body;
+                    },
+                },
+                .start_dash => switch (c) {
+                    '-' => st = .end,
+                    '>' => return .{ .comment = try out.toOwnedSlice(self.arena) },
+                    else => {
+                        try out.append(self.arena, '-');
+                        self.pos -= 1;
+                        st = .body;
+                    },
+                },
+                .body => switch (c) {
+                    '<' => {
+                        try out.append(self.arena, '<');
+                        st = .lt;
+                    },
+                    '-' => st = .end_dash,
+                    0 => try out.appendSlice(self.arena, "\u{FFFD}"),
+                    else => try out.append(self.arena, c),
+                },
+                .lt => switch (c) {
+                    '!' => {
+                        try out.append(self.arena, '!');
+                        st = .lt_bang;
+                    },
+                    '<' => try out.append(self.arena, '<'),
+                    else => {
+                        self.pos -= 1;
+                        st = .body;
+                    },
+                },
+                .lt_bang => switch (c) {
+                    '-' => st = .lt_bang_dash,
+                    else => {
+                        self.pos -= 1;
+                        st = .body;
+                    },
+                },
+                .lt_bang_dash => switch (c) {
+                    '-' => st = .lt_bang_dash_dash,
+                    else => {
+                        try out.append(self.arena, '-');
+                        self.pos -= 1;
+                        st = .body;
+                    },
+                },
+                .lt_bang_dash_dash => switch (c) {
+                    '>' => {
+                        self.pos -= 1;
+                        st = .end;
+                    },
+                    else => {
+                        try out.appendSlice(self.arena, "--");
+                        self.pos -= 1;
+                        st = .body;
+                    },
+                },
+                .end_dash => switch (c) {
+                    '-' => st = .end,
+                    else => {
+                        try out.append(self.arena, '-');
+                        self.pos -= 1;
+                        st = .body;
+                    },
+                },
+                .end => switch (c) {
+                    '>' => return .{ .comment = try out.toOwnedSlice(self.arena) },
+                    '!' => st = .end_bang,
+                    '-' => try out.append(self.arena, '-'),
+                    else => {
+                        try out.appendSlice(self.arena, "--");
+                        self.pos -= 1;
+                        st = .body;
+                    },
+                },
+                .end_bang => switch (c) {
+                    '-' => {
+                        try out.appendSlice(self.arena, "--!");
+                        st = .end_dash;
+                    },
+                    '>' => return .{ .comment = try out.toOwnedSlice(self.arena) },
+                    else => {
+                        try out.appendSlice(self.arena, "--!");
+                        self.pos -= 1;
+                        st = .body;
+                    },
+                },
+            }
         }
-        return .{ .comment = try self.replaceNul(self.src[start..self.pos]) };
+        // EOF in any comment state emits the comment buffer as-is (without pending end dashes)
+        return .{ .comment = try out.toOwnedSlice(self.arena) };
     }
 
     fn lexBogusComment(self: *Tokenizer) !Token {
@@ -288,9 +383,13 @@ pub const Tokenizer = struct {
         self.pos += 9; // skip `<!DOCTYPE`
         var dt: DoctypeToken = .{};
         self.skipWs();
-        if (self.pos >= self.src.len or self.src[self.pos] == '>') {
+        if (self.pos >= self.src.len) {
             dt.force_quirks = true;
-            if (self.pos < self.src.len) self.pos += 1;
+            return .{ .doctype = dt };
+        }
+        if (self.src[self.pos] == '>') {
+            dt.force_quirks = true;
+            self.pos += 1;
             return .{ .doctype = dt };
         }
 
@@ -300,35 +399,100 @@ pub const Tokenizer = struct {
         dt.name = try self.toLowerAlloc(self.src[name_start..self.pos]);
 
         self.skipWs();
+        if (self.pos >= self.src.len) {
+            dt.force_quirks = true;
+            return .{ .doctype = dt };
+        }
+        if (self.src[self.pos] == '>') {
+            self.pos += 1;
+            return .{ .doctype = dt };
+        }
+
         if (self.startsWithIgnoreCaseAt(self.pos, "PUBLIC")) {
             self.pos += 6;
             self.skipWs();
-            dt.public_id = try self.lexQuotedDoctypeId();
-            self.skipWs();
-            if (self.pos < self.src.len and (self.src[self.pos] == '"' or self.src[self.pos] == '\'')) {
-                dt.system_id = try self.lexQuotedDoctypeId();
+            if (self.pos >= self.src.len) {
+                dt.force_quirks = true;
+                return .{ .doctype = dt };
+            }
+            if (self.src[self.pos] != '"' and self.src[self.pos] != '\'') {
+                dt.force_quirks = true;
+            } else {
+                dt.public_id = try self.lexQuotedDoctypeId(&dt.force_quirks);
+                self.skipWs();
+                if (self.pos >= self.src.len) {
+                    dt.force_quirks = true;
+                    return .{ .doctype = dt };
+                } else if (self.src[self.pos] == '>') {
+                    self.pos += 1;
+                    return .{ .doctype = dt };
+                } else if (self.src[self.pos] == '"' or self.src[self.pos] == '\'') {
+                    dt.system_id = try self.lexQuotedDoctypeId(&dt.force_quirks);
+                    self.skipWs();
+                    if (self.pos >= self.src.len) {
+                        dt.force_quirks = true;
+                        return .{ .doctype = dt };
+                    }
+                    if (self.src[self.pos] == '>') {
+                        self.pos += 1;
+                        return .{ .doctype = dt };
+                    }
+                    // Anything else enters bogus DOCTYPE state (§13.2.5.66: does NOT set force_quirks on EOF)
+                } else {
+                    dt.force_quirks = true;
+                }
             }
         } else if (self.startsWithIgnoreCaseAt(self.pos, "SYSTEM")) {
             self.pos += 6;
             self.skipWs();
-            dt.system_id = try self.lexQuotedDoctypeId();
+            if (self.pos >= self.src.len) {
+                dt.force_quirks = true;
+                return .{ .doctype = dt };
+            }
+            if (self.src[self.pos] != '"' and self.src[self.pos] != '\'') {
+                dt.force_quirks = true;
+            } else {
+                dt.system_id = try self.lexQuotedDoctypeId(&dt.force_quirks);
+                self.skipWs();
+                if (self.pos >= self.src.len) {
+                    dt.force_quirks = true;
+                    return .{ .doctype = dt };
+                }
+                if (self.src[self.pos] == '>') {
+                    self.pos += 1;
+                    return .{ .doctype = dt };
+                }
+                // Anything else enters bogus DOCTYPE state (§13.2.5.66: does NOT set force_quirks on EOF)
+            }
+        } else {
+            dt.force_quirks = true;
         }
 
-        // Skip until '>'
+        // Bogus DOCTYPE state (§13.2.5.66): skip until '>' or EOF without modifying force_quirks
         while (self.pos < self.src.len and self.src[self.pos] != '>') : (self.pos += 1) {}
         if (self.pos < self.src.len) self.pos += 1;
         return .{ .doctype = dt };
     }
 
-    fn lexQuotedDoctypeId(self: *Tokenizer) !?[]const u8 {
-        if (self.pos >= self.src.len) return null;
+    fn lexQuotedDoctypeId(self: *Tokenizer, force_quirks: *bool) !?[]const u8 {
+        if (self.pos >= self.src.len) {
+            force_quirks.* = true;
+            return null;
+        }
         const quote = self.src[self.pos];
-        if (quote != '"' and quote != '\'') return null;
+        if (quote != '"' and quote != '\'') {
+            force_quirks.* = true;
+            return null;
+        }
         self.pos += 1;
         const start = self.pos;
         while (self.pos < self.src.len and self.src[self.pos] != quote and self.src[self.pos] != '>') : (self.pos += 1) {}
         const val = try self.replaceNul(self.src[start..self.pos]);
-        if (self.pos < self.src.len and self.src[self.pos] == quote) self.pos += 1;
+        if (self.pos < self.src.len and self.src[self.pos] == quote) {
+            self.pos += 1;
+        } else {
+            force_quirks.* = true;
+        }
         return val;
     }
 
@@ -343,6 +507,7 @@ pub const Tokenizer = struct {
 
         var attrs: std.ArrayList(RawAttr) = .empty;
         var self_closing = false;
+        var closed = false;
 
         while (self.pos < self.src.len) {
             self.skipWs();
@@ -350,6 +515,7 @@ pub const Tokenizer = struct {
             const c = self.src[self.pos];
             if (c == '>') {
                 self.pos += 1;
+                closed = true;
                 break;
             }
             if (c == '/') {
@@ -357,13 +523,15 @@ pub const Tokenizer = struct {
                 if (self.pos < self.src.len and self.src[self.pos] == '>') {
                     self_closing = true;
                     self.pos += 1;
+                    closed = true;
                     break;
                 }
                 continue;
             }
 
-            // Attribute name
+            // Attribute name: per WHATWG §13.2.5.32, a leading '=' is part of the attribute name!
             const attr_start = self.pos;
+            if (self.src[self.pos] == '=') self.pos += 1;
             while (self.pos < self.src.len) : (self.pos += 1) {
                 const ac = self.src[self.pos];
                 if (isAsciiWs(ac) or ac == '=' or ac == '/' or ac == '>') break;
@@ -375,7 +543,11 @@ pub const Tokenizer = struct {
             if (self.pos < self.src.len and self.src[self.pos] == '=') {
                 self.pos += 1;
                 self.skipWs();
-                attr_val = try self.lexAttrValue();
+                if (self.pos < self.src.len and self.src[self.pos] == '>') {
+                    // Missing attribute value (`<a b=>`): empty value, do not consume '>'
+                } else {
+                    attr_val = try self.lexAttrValue();
+                }
             }
 
             // WHATWG §13.2.5.33: ignore duplicate attribute names (first wins)
@@ -392,6 +564,9 @@ pub const Tokenizer = struct {
                 }
             }
         }
+
+        // WHATWG §13.2.5: EOF inside start tag discards the incomplete tag
+        if (!closed) return .eof;
 
         self.last_start_tag = name;
         return .{ .start_tag = .{
@@ -411,10 +586,12 @@ pub const Tokenizer = struct {
         const name = try self.toLowerAlloc(self.src[name_start..self.pos]);
 
         // Discard any trailing attributes on end tags until '>'
+        var closed = false;
         while (self.pos < self.src.len) {
             const c = self.src[self.pos];
             if (c == '>') {
                 self.pos += 1;
+                closed = true;
                 break;
             }
             if (c == '"' or c == '\'') {
@@ -426,6 +603,7 @@ pub const Tokenizer = struct {
                 self.pos += 1;
             }
         }
+        if (!closed) return .eof;
         return .{ .end_tag = .{ .name = name } };
     }
 

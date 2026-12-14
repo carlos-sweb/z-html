@@ -1,5 +1,6 @@
 zig-out/
 dist/
+tests/.cache/
 .zig-cache/
 zig-cache/
 *.o
