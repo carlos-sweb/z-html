@@ -1,6 +1,7 @@
 zig-out/
 dist/
 tests/.cache/
+bench/vs_lexbor/.cache/
 .zig-cache/
 zig-cache/
 *.o
