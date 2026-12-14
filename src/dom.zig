@@ -3,6 +3,9 @@
 
 const std = @import("std");
 const limits = @import("limits.zig");
+const tags = @import("tags.zig");
+
+pub const TagId = tags.TagId;
 
 pub const Namespace = enum(u8) {
     html = 0,
@@ -40,6 +43,7 @@ pub const Attribute = struct {
 pub const Node = struct {
     kind: NodeKind,
     namespace: Namespace = .html,
+    tag_id: TagId = .unknown,
     tag_name: []const u8 = "",
     data: []const u8 = "",
     system_id: []const u8 = "",
@@ -294,17 +298,52 @@ pub const Document = struct {
     head: ?*Node = null,
     body: ?*Node = null,
     quirks_mode: QuirksMode = .no_quirks,
+    node_slab: []Node = &.{},
+    next_node_cap: usize = 64,
+    attr_slab: []Attribute = &.{},
+    next_attr_cap: usize = 128,
 
     pub fn init(backing_allocator: std.mem.Allocator) !Document {
+        return initWithHint(backing_allocator, 0);
+    }
+
+    pub fn initWithHint(backing_allocator: std.mem.Allocator, html_len: usize) !Document {
         var arena_state = std.heap.ArenaAllocator.init(backing_allocator);
         errdefer arena_state.deinit();
         const alloc = arena_state.allocator();
-        const root = try alloc.create(Node);
+        const init_nodes: usize = if (html_len == 0) 64 else @max(64, @min(html_len / 12, 8192));
+        const init_attrs: usize = if (html_len == 0) 128 else @max(128, @min(html_len / 16, 8192));
+        const slab = try alloc.alloc(Node, init_nodes);
+        const root = &slab[0];
         root.* = .{ .kind = .document };
         return .{
             .arena_state = arena_state,
             .root = root,
+            .node_slab = slab[1..],
+            .next_node_cap = @min(init_nodes * 2, 8192),
+            .next_attr_cap = init_attrs,
         };
+    }
+
+    pub inline fn allocNode(self: *Document) !*Node {
+        if (self.node_slab.len == 0) {
+            self.node_slab = try self.allocator().alloc(Node, self.next_node_cap);
+            self.next_node_cap = @min(self.next_node_cap * 2, 8192);
+        }
+        const n = &self.node_slab[0];
+        self.node_slab = self.node_slab[1..];
+        return n;
+    }
+
+    pub inline fn allocAttrs(self: *Document, count: usize) ![]Attribute {
+        if (self.attr_slab.len < count) {
+            const cap = @max(self.next_attr_cap, count);
+            self.attr_slab = try self.allocator().alloc(Attribute, cap);
+            self.next_attr_cap = @min(cap * 2, 8192);
+        }
+        const slice = self.attr_slab[0..count];
+        self.attr_slab = self.attr_slab[count..];
+        return slice;
     }
 
     pub fn deinit(self: *Document) void {
@@ -318,14 +357,21 @@ pub const Document = struct {
 
     pub fn createElement(self: *Document, tag_name: []const u8, ns: Namespace) !*Node {
         const alloc = self.allocator();
-        const n = try alloc.create(Node);
+        const owned = try alloc.dupe(u8, tag_name);
+        return self.createElementOwned(owned, tags.fromLower(owned), ns);
+    }
+
+    /// Zero-copy internal constructor: `tag_name` MUST already live in `self.arena_state` or static memory.
+    pub inline fn createElementOwned(self: *Document, tag_name: []const u8, tag_id: TagId, ns: Namespace) !*Node {
+        const n = try self.allocNode();
         n.* = .{
             .kind = .element,
             .namespace = ns,
-            .tag_name = try alloc.dupe(u8, tag_name),
+            .tag_id = tag_id,
+            .tag_name = tag_name,
         };
-        if (ns == .html and std.mem.eql(u8, tag_name, "template")) {
-            const frag = try alloc.create(Node);
+        if (ns == .html and tag_id == .template) {
+            const frag = try self.allocNode();
             frag.* = .{ .kind = .document };
             n.template_content = frag;
         }
@@ -334,32 +380,50 @@ pub const Document = struct {
 
     pub fn createText(self: *Document, text: []const u8) !*Node {
         const alloc = self.allocator();
-        const n = try alloc.create(Node);
+        return self.createTextOwned(try alloc.dupe(u8, text));
+    }
+
+    /// Zero-copy internal constructor: `text` MUST already live in `self.arena_state`.
+    pub inline fn createTextOwned(self: *Document, text: []const u8) !*Node {
+        const n = try self.allocNode();
         n.* = .{
             .kind = .text,
-            .data = try alloc.dupe(u8, text),
+            .data = text,
         };
         return n;
     }
 
     pub fn createComment(self: *Document, comment: []const u8) !*Node {
         const alloc = self.allocator();
-        const n = try alloc.create(Node);
+        return self.createCommentOwned(try alloc.dupe(u8, comment));
+    }
+
+    /// Zero-copy internal constructor: `comment` MUST already live in `self.arena_state`.
+    pub inline fn createCommentOwned(self: *Document, comment: []const u8) !*Node {
+        const n = try self.allocNode();
         n.* = .{
             .kind = .comment,
-            .data = try alloc.dupe(u8, comment),
+            .data = comment,
         };
         return n;
     }
 
     pub fn createDoctype(self: *Document, name: []const u8, public_id: []const u8, system_id: []const u8) !*Node {
         const alloc = self.allocator();
-        const n = try alloc.create(Node);
+        return self.createDoctypeOwned(
+            try alloc.dupe(u8, name),
+            try alloc.dupe(u8, public_id),
+            try alloc.dupe(u8, system_id),
+        );
+    }
+
+    pub fn createDoctypeOwned(self: *Document, name: []const u8, public_id: []const u8, system_id: []const u8) !*Node {
+        const n = try self.allocNode();
         n.* = .{
             .kind = .doctype,
-            .tag_name = try alloc.dupe(u8, name),
-            .data = try alloc.dupe(u8, public_id),
-            .system_id = try alloc.dupe(u8, system_id),
+            .tag_name = name,
+            .data = public_id,
+            .system_id = system_id,
         };
         return n;
     }
@@ -381,6 +445,23 @@ pub const Document = struct {
         parent.appendChild(tn);
     }
 
+    /// Zero-copy variant of `appendText`: `text` MUST already live in `self.arena_state`.
+    pub fn appendTextOwned(self: *Document, parent: *Node, text: []const u8) !void {
+        if (text.len == 0) return;
+        if (parent.last_child) |last| {
+            if (last.kind == .text) {
+                const alloc = self.allocator();
+                const merged = try alloc.alloc(u8, last.data.len + text.len);
+                @memcpy(merged[0..last.data.len], last.data);
+                @memcpy(merged[last.data.len..], text);
+                last.data = merged;
+                return;
+            }
+        }
+        const tn = try self.createTextOwned(text);
+        parent.appendChild(tn);
+    }
+
     pub fn getElementById(self: *const Document, target_id: []const u8) ?*const Node {
         return self.root.getElementById(target_id);
     }
@@ -395,6 +476,7 @@ pub const Document = struct {
         copy.* = .{
             .kind = src.kind,
             .namespace = src.namespace,
+            .tag_id = src.tag_id,
             .tag_name = if (src.tag_name.len > 0) try alloc.dupe(u8, src.tag_name) else "",
             .data = if (src.data.len > 0) try alloc.dupe(u8, src.data) else "",
             .system_id = if (src.system_id.len > 0) try alloc.dupe(u8, src.system_id) else "",

@@ -7,10 +7,12 @@ const std = @import("std");
 const dom = @import("dom.zig");
 const tok = @import("tokenizer.zig");
 const limits = @import("limits.zig");
+const tags = @import("tags.zig");
 
 pub const Document = dom.Document;
 pub const Node = dom.Node;
 pub const Namespace = dom.Namespace;
+pub const TagId = tags.TagId;
 
 const InsertionMode = enum {
     initial,
@@ -40,7 +42,7 @@ const FormattingEntry = union(enum) {
 };
 
 pub fn parseDocument(backing_allocator: std.mem.Allocator, html: []const u8) !Document {
-    var doc = try Document.init(backing_allocator);
+    var doc = try Document.initWithHint(backing_allocator, html.len);
     errdefer doc.deinit();
 
     var builder = try TreeBuilder.init(&doc, html, null);
@@ -50,7 +52,7 @@ pub fn parseDocument(backing_allocator: std.mem.Allocator, html: []const u8) !Do
 
 /// Parse an HTML fragment as if setting `innerHTML` on `context_tag` (e.g. `"div"`, `"tbody"`).
 pub fn parseFragment(backing_allocator: std.mem.Allocator, html: []const u8, context_tag: []const u8) !Document {
-    var doc = try Document.init(backing_allocator);
+    var doc = try Document.initWithHint(backing_allocator, html.len);
     errdefer doc.deinit();
 
     var builder = try TreeBuilder.init(&doc, html, context_tag);
@@ -74,8 +76,9 @@ const TreeBuilder = struct {
         const alloc = doc.allocator();
         var tb = TreeBuilder{
             .doc = doc,
-            .tokenizer = try tok.Tokenizer.init(alloc, html),
+            .tokenizer = try tok.Tokenizer.initForTreeBuilder(alloc, html),
         };
+        try tb.open_elements.ensureTotalCapacity(alloc, 32);
 
         if (context_tag) |ctx| {
             tb.is_fragment = true;
@@ -125,13 +128,19 @@ const TreeBuilder = struct {
 
     fn run(self: *TreeBuilder) !void {
         while (true) {
-            self.tokenizer.allow_cdata = if (self.currentNode()) |cn| cn.namespace != .html else false;
+            const cn = self.currentNode();
+            const is_foreign = if (cn) |n| n.namespace != .html else false;
+            self.tokenizer.allow_cdata = is_foreign;
             const token = try self.tokenizer.nextToken();
             if (token == .eof) {
                 try self.processToken(token);
                 break;
             }
-            try self.processToken(token);
+            if (!is_foreign and self.mode == .in_body) {
+                try self.modeInBody(token);
+            } else {
+                try self.processToken(token);
+            }
         }
     }
 
@@ -181,14 +190,14 @@ const TreeBuilder = struct {
                 try self.processToken(.{ .text = trimmed });
             },
             .comment => |c| {
-                const cn = try self.doc.createComment(c);
+                const cn = try self.doc.createCommentOwned(c);
                 self.doc.root.appendChild(cn);
             },
             .doctype => |dt| {
                 const name = dt.name orelse "";
                 const pub_id = dt.public_id orelse "";
                 const sys_id = dt.system_id orelse "";
-                const dnode = try self.doc.createDoctype(name, pub_id, sys_id);
+                const dnode = try self.doc.createDoctypeOwned(name, pub_id, sys_id);
                 self.doc.root.appendChild(dnode);
                 self.doc.doctype = dnode;
                 self.doc.quirks_mode = detectQuirksMode(dt);
@@ -419,180 +428,204 @@ const TreeBuilder = struct {
             .doctype => {},
             .comment => |c| try self.insertComment(c),
             .text => |t| {
-                // Strip NUL bytes in body per WHATWG §13.2.6.4.7
-                const clean = try stripNul(self.doc.allocator(), t);
+                // Strip NUL bytes in body per WHATWG §13.2.6.4.7 (only when tokenizer saw special chars)
+                const clean = if (self.tokenizer.last_text_may_have_nul)
+                    try stripNul(self.doc.allocator(), t)
+                else
+                    t;
                 if (clean.len == 0) return;
-                try self.reconstructActiveFormatting();
+                if (self.active_formatting.items.len > 0) try self.reconstructActiveFormatting();
                 try self.insertText(clean);
-                if (!isAllAsciiWs(clean)) self.frameset_ok = false;
+                if (self.frameset_ok and !isAllAsciiWs(clean)) self.frameset_ok = false;
             },
             .start_tag => |st| {
-                if (std.mem.eql(u8, st.name, "html")) {
-                    try self.mergeAttrs(self.doc.html, st.attrs);
-                } else if (std.mem.eql(u8, st.name, "body")) {
-                    try self.mergeAttrs(self.doc.body, st.attrs);
-                    self.frameset_ok = false;
-                } else if (isTagIn(st.name, &.{ "base", "basefont", "bgsound", "link", "meta", "noframes", "script", "style", "template", "title" })) {
-                    try self.modeInHead(token);
-                } else if (isTagIn(st.name, &.{
-                    "address", "article", "aside",   "blockquote", "center",     "details", "dialog",
-                    "dir",     "div",     "dl",      "fieldset",   "figcaption", "figure",  "footer",
-                    "header",  "hgroup",  "main",    "menu",       "nav",        "ol",      "p",
-                    "search",  "section", "summary", "ul",
-                })) {
+                const fl = st.tag_id.flags();
+                if (fl.is_block_p_closer) {
                     self.closePIfInButtonScope();
                     _ = try self.insertElement(st, .html);
-                } else if (isHeadingTag(st.name)) {
-                    self.closePIfInButtonScope();
-                    if (self.currentNode()) |cn| {
-                        if (isHeadingTag(cn.tag_name)) _ = self.popOpen();
-                    }
-                    _ = try self.insertElement(st, .html);
-                } else if (isTagIn(st.name, &.{ "pre", "listing" })) {
-                    self.closePIfInButtonScope();
-                    _ = try self.insertElement(st, .html);
-                    self.frameset_ok = false;
-                } else if (std.mem.eql(u8, st.name, "li")) {
-                    self.frameset_ok = false;
-                    var i = self.open_elements.items.len;
-                    while (i > 0) {
-                        i -= 1;
-                        const n = self.open_elements.items[i];
-                        if (std.mem.eql(u8, n.tag_name, "li")) {
-                            self.popUntilTag("li");
-                            break;
-                        }
-                        if (isSpecialTag(n.tag_name) and !isTagIn(n.tag_name, &.{ "address", "div", "p" })) break;
-                    }
-                    self.closePIfInButtonScope();
-                    _ = try self.insertElement(st, .html);
-                } else if (isTagIn(st.name, &.{ "dd", "dt" })) {
-                    self.frameset_ok = false;
-                    var i = self.open_elements.items.len;
-                    while (i > 0) {
-                        i -= 1;
-                        const n = self.open_elements.items[i];
-                        if (std.mem.eql(u8, n.tag_name, "dd") or std.mem.eql(u8, n.tag_name, "dt")) {
-                            self.popUntilTag(n.tag_name);
-                            break;
-                        }
-                        if (isSpecialTag(n.tag_name) and !isTagIn(n.tag_name, &.{ "address", "div", "p" })) break;
-                    }
-                    self.closePIfInButtonScope();
-                    _ = try self.insertElement(st, .html);
-                } else if (std.mem.eql(u8, st.name, "plaintext")) {
-                    self.closePIfInButtonScope();
-                    _ = try self.insertElement(st, .html);
-                    self.tokenizer.setState(.plaintext);
-                } else if (std.mem.eql(u8, st.name, "button")) {
-                    if (self.hasInScope("button")) self.popUntilTag("button");
-                    try self.reconstructActiveFormatting();
-                    _ = try self.insertElement(st, .html);
-                    self.frameset_ok = false;
-                } else if (std.mem.eql(u8, st.name, "a")) {
-                    if (self.findActiveFormatting("a")) |_| {
-                        try self.runAdoptionAgency("a");
-                    }
-                    try self.reconstructActiveFormatting();
-                    const el = try self.insertElement(st, .html);
-                    try self.pushActiveFormatting(el);
-                } else if (isFormattingTag(st.name)) {
-                    try self.reconstructActiveFormatting();
-                    const el = try self.insertElement(st, .html);
-                    try self.pushActiveFormatting(el);
-                } else if (std.mem.eql(u8, st.name, "table")) {
-                    if (self.doc.quirks_mode != .quirks) self.closePIfInButtonScope();
-                    _ = try self.insertElement(st, .html);
-                    self.frameset_ok = false;
-                    self.mode = .in_table;
-                } else if (isVoidTag(st.name)) {
+                } else if (fl.is_void) {
                     try self.reconstructActiveFormatting();
                     _ = try self.insertVoidElement(st, .html);
                     self.frameset_ok = false;
-                } else if (std.mem.eql(u8, st.name, "textarea")) {
-                    _ = try self.insertElement(st, .html);
-                    self.tokenizer.setState(.rcdata);
-                    self.original_mode = self.mode;
-                    self.frameset_ok = false;
-                    self.mode = .text;
-                } else if (isTagIn(st.name, &.{ "xmp", "iframe", "noembed" })) {
-                    if (std.mem.eql(u8, st.name, "xmp")) self.closePIfInButtonScope();
+                } else if (fl.is_formatting) {
                     try self.reconstructActiveFormatting();
-                    self.frameset_ok = false;
-                    _ = try self.insertElement(st, .html);
-                    self.tokenizer.setState(.rawtext);
-                    self.original_mode = self.mode;
-                    self.mode = .text;
-                } else if (std.mem.eql(u8, st.name, "select")) {
-                    try self.reconstructActiveFormatting();
-                    _ = try self.insertElement(st, .html);
-                    self.frameset_ok = false;
-                    self.mode = .in_select;
-                } else if (isTagIn(st.name, &.{ "optgroup", "option" })) {
+                    const el = try self.insertElement(st, .html);
+                    try self.pushActiveFormatting(el);
+                } else if (fl.is_heading) {
+                    self.closePIfInButtonScope();
                     if (self.currentNode()) |cn| {
-                        if (std.mem.eql(u8, cn.tag_name, "option")) _ = self.popOpen();
+                        if (cn.tag_id.isHeading()) _ = self.popOpen();
                     }
-                    try self.reconstructActiveFormatting();
                     _ = try self.insertElement(st, .html);
-                } else if (std.mem.eql(u8, st.name, "math")) {
-                    try self.reconstructActiveFormatting();
-                    if (st.self_closing) {
-                        _ = try self.insertVoidElement(st, .mathml);
-                    } else {
-                        _ = try self.insertElement(st, .mathml);
-                    }
-                } else if (std.mem.eql(u8, st.name, "svg")) {
-                    try self.reconstructActiveFormatting();
-                    if (st.self_closing) {
-                        _ = try self.insertVoidElement(st, .svg);
-                    } else {
-                        _ = try self.insertElement(st, .svg);
-                    }
-                } else {
-                    try self.reconstructActiveFormatting();
-                    _ = try self.insertElement(st, .html);
+                } else if (fl.is_head_in_body) {
+                    try self.modeInHead(token);
+                } else switch (st.tag_id) {
+                    .html => try self.mergeAttrs(self.doc.html, st.attrs),
+                    .body => {
+                        try self.mergeAttrs(self.doc.body, st.attrs);
+                        self.frameset_ok = false;
+                    },
+                    .pre, .listing => {
+                        self.closePIfInButtonScope();
+                        _ = try self.insertElement(st, .html);
+                        self.frameset_ok = false;
+                    },
+                    .li => {
+                        self.frameset_ok = false;
+                        var i = self.open_elements.items.len;
+                        while (i > 0) {
+                            i -= 1;
+                            const n = self.open_elements.items[i];
+                            if (n.tag_id == .li) {
+                                self.popUntilTagId(.li);
+                                break;
+                            }
+                            if (n.tag_id.isSpecial() and n.tag_id != .address and n.tag_id != .div and n.tag_id != .p) break;
+                        }
+                        self.closePIfInButtonScope();
+                        _ = try self.insertElement(st, .html);
+                    },
+                    .dd, .dt => {
+                        self.frameset_ok = false;
+                        var i = self.open_elements.items.len;
+                        while (i > 0) {
+                            i -= 1;
+                            const n = self.open_elements.items[i];
+                            if (n.tag_id == .dd or n.tag_id == .dt) {
+                                self.popUntilTagId(n.tag_id);
+                                break;
+                            }
+                            if (n.tag_id.isSpecial() and n.tag_id != .address and n.tag_id != .div and n.tag_id != .p) break;
+                        }
+                        self.closePIfInButtonScope();
+                        _ = try self.insertElement(st, .html);
+                    },
+                    .plaintext => {
+                        self.closePIfInButtonScope();
+                        _ = try self.insertElement(st, .html);
+                        self.tokenizer.setState(.plaintext);
+                    },
+                    .button => {
+                        if (self.hasInScopeId(.button)) self.popUntilTagId(.button);
+                        try self.reconstructActiveFormatting();
+                        _ = try self.insertElement(st, .html);
+                        self.frameset_ok = false;
+                    },
+                    .a => {
+                        if (self.findActiveFormatting("a")) |_| {
+                            try self.runAdoptionAgency("a");
+                        }
+                        try self.reconstructActiveFormatting();
+                        const el = try self.insertElement(st, .html);
+                        try self.pushActiveFormatting(el);
+                    },
+                    .table => {
+                        if (self.doc.quirks_mode != .quirks) self.closePIfInButtonScope();
+                        _ = try self.insertElement(st, .html);
+                        self.frameset_ok = false;
+                        self.mode = .in_table;
+                    },
+                    .textarea => {
+                        _ = try self.insertElement(st, .html);
+                        self.tokenizer.setState(.rcdata);
+                        self.original_mode = self.mode;
+                        self.frameset_ok = false;
+                        self.mode = .text;
+                    },
+                    .xmp, .iframe, .noembed => {
+                        if (st.tag_id == .xmp) self.closePIfInButtonScope();
+                        try self.reconstructActiveFormatting();
+                        self.frameset_ok = false;
+                        _ = try self.insertElement(st, .html);
+                        self.tokenizer.setState(.rawtext);
+                        self.original_mode = self.mode;
+                        self.mode = .text;
+                    },
+                    .select => {
+                        try self.reconstructActiveFormatting();
+                        _ = try self.insertElement(st, .html);
+                        self.frameset_ok = false;
+                        self.mode = .in_select;
+                    },
+                    .optgroup, .option => {
+                        if (self.currentNode()) |cn| {
+                            if (cn.tag_id == .option) _ = self.popOpen();
+                        }
+                        try self.reconstructActiveFormatting();
+                        _ = try self.insertElement(st, .html);
+                    },
+                    .math => {
+                        try self.reconstructActiveFormatting();
+                        if (st.self_closing) {
+                            _ = try self.insertVoidElement(st, .mathml);
+                        } else {
+                            _ = try self.insertElement(st, .mathml);
+                        }
+                    },
+                    .svg => {
+                        try self.reconstructActiveFormatting();
+                        if (st.self_closing) {
+                            _ = try self.insertVoidElement(st, .svg);
+                        } else {
+                            _ = try self.insertElement(st, .svg);
+                        }
+                    },
+                    else => {
+                        try self.reconstructActiveFormatting();
+                        _ = try self.insertElement(st, .html);
+                    },
                 }
             },
             .end_tag => |et| {
-                if (std.mem.eql(u8, et.name, "template")) {
-                    try self.modeInHead(token);
-                } else if (std.mem.eql(u8, et.name, "body")) {
-                    if (self.hasInScope("body")) self.mode = .after_body;
-                } else if (std.mem.eql(u8, et.name, "html")) {
-                    if (self.hasInScope("body")) {
-                        self.mode = .after_body;
-                        try self.processToken(token);
-                    }
-                } else if (std.mem.eql(u8, et.name, "p")) {
-                    if (!self.hasInButtonScope("p")) {
-                        _ = try self.insertElement(.{ .name = "p" }, .html);
-                    }
-                    self.popUntilTag("p");
-                } else if (std.mem.eql(u8, et.name, "br")) {
-                    try self.reconstructActiveFormatting();
-                    _ = try self.insertVoidElement(.{ .name = "br" }, .html);
-                    self.frameset_ok = false;
-                } else if (isFormattingTag(et.name) or std.mem.eql(u8, et.name, "a")) {
+                const fl = et.tag_id.flags();
+                if (fl.is_formatting or et.tag_id == .a) {
                     try self.runAdoptionAgency(et.name);
-                } else if (isHeadingTag(et.name)) {
+                } else if (fl.is_heading) {
                     if (self.hasAnyHeadingInScope()) {
                         while (self.open_elements.items.len > 1) {
                             const popped = self.popOpen().?;
-                            if (isHeadingTag(popped.tag_name)) break;
+                            if (popped.tag_id.isHeading()) break;
                         }
                     }
-                } else {
-                    // Any other end tag (§13.2.6.4.7)
-                    var i = self.open_elements.items.len;
-                    while (i > 0) {
-                        i -= 1;
-                        const n = self.open_elements.items[i];
-                        if (std.mem.eql(u8, n.tag_name, et.name)) {
-                            self.open_elements.items.len = i;
-                            break;
+                } else switch (et.tag_id) {
+                    .template => try self.modeInHead(token),
+                    .body => {
+                        if (self.hasInScopeId(.body)) self.mode = .after_body;
+                    },
+                    .html => {
+                        if (self.hasInScopeId(.body)) {
+                            self.mode = .after_body;
+                            try self.processToken(token);
                         }
-                        if (isSpecialTag(n.tag_name)) break;
-                    }
+                    },
+                    .p => {
+                        if (!self.hasInButtonScopeId(.p)) {
+                            _ = try self.insertElement(.{ .name = "p", .tag_id = .p }, .html);
+                        }
+                        self.popUntilTagId(.p);
+                    },
+                    .br => {
+                        try self.reconstructActiveFormatting();
+                        _ = try self.insertVoidElement(.{ .name = "br", .tag_id = .br }, .html);
+                        self.frameset_ok = false;
+                    },
+                    else => {
+                        // Any other end tag (§13.2.6.4.7)
+                        var i = self.open_elements.items.len;
+                        while (i > 0) {
+                            i -= 1;
+                            const n = self.open_elements.items[i];
+                            const matched = if (et.tag_id != .unknown)
+                                n.tag_id == et.tag_id
+                            else
+                                n.tag_id == .unknown and std.mem.eql(u8, n.tag_name, et.name);
+                            if (matched) {
+                                self.open_elements.items.len = i;
+                                break;
+                            }
+                            if (n.tag_id.isSpecial()) break;
+                        }
+                    },
                 }
             },
             .eof => {},
@@ -1160,35 +1193,41 @@ const TreeBuilder = struct {
 
     // --- DOM & Stack Helpers ---
     fn insertImplicitHtml(self: *TreeBuilder) !void {
-        const el = try self.doc.createElement("html", .html);
+        const el = try self.doc.createElementOwned("html", .html, .html);
         self.doc.root.appendChild(el);
         self.doc.html = el;
         try self.pushOpen(el);
     }
 
     fn insertImplicitHead(self: *TreeBuilder) !void {
-        const el = try self.doc.createElement("head", .html);
+        const el = try self.doc.createElementOwned("head", .head, .html);
         self.appendToCurrentLocation(el);
         self.doc.head = el;
         try self.pushOpen(el);
     }
 
     fn insertImplicitBody(self: *TreeBuilder) !void {
-        const el = try self.doc.createElement("body", .html);
+        const el = try self.doc.createElementOwned("body", .body, .html);
         self.appendToCurrentLocation(el);
         self.doc.body = el;
         try self.pushOpen(el);
     }
 
     fn createElementFromTag(self: *TreeBuilder, st: tok.TagToken, ns: Namespace) !*Node {
-        const el = try self.doc.createElement(st.name, ns);
-        const alloc = self.doc.allocator();
-        for (st.attrs) |a| {
-            const adj_name = if (ns == .svg) adjustSvgAttrName(a.name) else a.name;
-            try el.attrs.append(alloc, .{
-                .name = try alloc.dupe(u8, adj_name),
-                .value = try alloc.dupe(u8, a.value),
-            });
+        const tid = if (st.tag_id != .unknown) st.tag_id else tags.fromLower(st.name);
+        const el = try self.doc.createElementOwned(st.name, tid, ns);
+        if (st.attrs.len > 0) {
+            const dst = try self.doc.allocAttrs(st.attrs.len);
+            if (ns == .svg) {
+                for (st.attrs, 0..) |a, idx| {
+                    dst[idx] = .{ .name = adjustSvgAttrName(a.name), .value = a.value };
+                }
+            } else {
+                for (st.attrs, 0..) |a, idx| {
+                    dst[idx] = .{ .name = a.name, .value = a.value };
+                }
+            }
+            el.attrs = .fromOwnedSlice(dst);
         }
         return el;
     }
@@ -1207,7 +1246,7 @@ const TreeBuilder = struct {
     }
 
     fn insertComment(self: *TreeBuilder, text: []const u8) !void {
-        const cn = try self.doc.createComment(text);
+        const cn = try self.doc.createCommentOwned(text);
         self.appendToCurrentLocation(cn);
     }
 
@@ -1215,13 +1254,13 @@ const TreeBuilder = struct {
         if (text.len == 0) return;
         if (self.foster_parenting) {
             if (self.fosterTarget()) |ft| {
-                const tn = try self.doc.createText(text);
+                const tn = try self.doc.createTextOwned(text);
                 ft.parent.insertBefore(tn, ft.before);
                 return;
             }
         }
         const target = self.appropriateInsertParent();
-        try self.doc.appendText(target, text);
+        try self.doc.appendTextOwned(target, text);
     }
 
     const FosterTarget = struct { parent: *Node, before: ?*Node };
@@ -1266,13 +1305,11 @@ const TreeBuilder = struct {
     }
 
     fn cloneElementShallow(self: *TreeBuilder, src: *const Node) !*Node {
-        const el = try self.doc.createElement(src.tag_name, src.namespace);
-        const alloc = self.doc.allocator();
-        for (src.attrs.items) |a| {
-            try el.attrs.append(alloc, .{
-                .name = try alloc.dupe(u8, a.name),
-                .value = try alloc.dupe(u8, a.value),
-            });
+        const el = try self.doc.createElementOwned(src.tag_name, src.tag_id, src.namespace);
+        if (src.attrs.items.len > 0) {
+            const alloc = self.doc.allocator();
+            try el.attrs.ensureTotalCapacityPrecise(alloc, src.attrs.items.len);
+            el.attrs.appendSliceAssumeCapacity(src.attrs.items);
         }
         return el;
     }
@@ -1356,19 +1393,48 @@ const TreeBuilder = struct {
         return false;
     }
 
+    fn popUntilTagId(self: *TreeBuilder, id: TagId) void {
+        while (self.open_elements.items.len > 1) {
+            const popped = self.popOpen().?;
+            if (popped.tag_id == id) break;
+        }
+    }
+
+    fn hasInScopeId(self: *const TreeBuilder, id: TagId) bool {
+        var i = self.open_elements.items.len;
+        while (i > 0) {
+            i -= 1;
+            const n = self.open_elements.items[i];
+            if (n.tag_id == id) return true;
+            if (n.tag_id.isScopeBarrier()) return false;
+        }
+        return false;
+    }
+
+    fn hasInButtonScopeId(self: *const TreeBuilder, id: TagId) bool {
+        var i = self.open_elements.items.len;
+        while (i > 0) {
+            i -= 1;
+            const n = self.open_elements.items[i];
+            if (n.tag_id == id) return true;
+            if (n.tag_id == .button or n.tag_id.isScopeBarrier()) return false;
+        }
+        return false;
+    }
+
     fn hasAnyHeadingInScope(self: *const TreeBuilder) bool {
         var i = self.open_elements.items.len;
         while (i > 0) {
             i -= 1;
             const n = self.open_elements.items[i];
-            if (isHeadingTag(n.tag_name)) return true;
-            if (isScopeBarrier(n.tag_name)) return false;
+            if (n.tag_id.isHeading()) return true;
+            if (n.tag_id.isScopeBarrier()) return false;
         }
         return false;
     }
 
-    fn closePIfInButtonScope(self: *TreeBuilder) void {
-        if (self.hasInButtonScope("p")) self.popUntilTag("p");
+    inline fn closePIfInButtonScope(self: *TreeBuilder) void {
+        if (self.hasInButtonScopeId(.p)) self.popUntilTagId(.p);
     }
 
     fn closeCell(self: *TreeBuilder) void {
@@ -1518,44 +1584,24 @@ fn detectQuirksMode(dt: tok.DoctypeToken) dom.QuirksMode {
     return .no_quirks;
 }
 
-pub fn isVoidTag(name: []const u8) bool {
-    return isTagIn(name, &.{
-        "area",  "base", "br",   "col",    "embed", "hr",  "img",
-        "input", "link", "meta", "source", "track", "wbr",
-    });
+pub inline fn isVoidTag(name: []const u8) bool {
+    return tags.fromLower(name).isVoid();
 }
 
 fn isHeadingTag(name: []const u8) bool {
-    return isTagIn(name, &.{ "h1", "h2", "h3", "h4", "h5", "h6" });
+    return tags.fromLower(name).isHeading();
 }
 
 fn isFormattingTag(name: []const u8) bool {
-    return isTagIn(name, &.{
-        "b", "big",   "code",   "em",     "font", "i", "nobr",
-        "s", "small", "strike", "strong", "tt",   "u",
-    });
+    return tags.fromLower(name).isFormatting();
 }
 
 fn isScopeBarrier(name: []const u8) bool {
-    return isTagIn(name, &.{
-        "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template",
-    });
+    return tags.fromLower(name).isScopeBarrier();
 }
 
 fn isSpecialTag(name: []const u8) bool {
-    return isTagIn(name, &.{
-        "address",    "applet",  "area",   "article",   "aside",   "base",     "basefont", "bgsound",
-        "blockquote", "body",    "br",     "button",    "caption", "center",   "col",      "colgroup",
-        "dd",         "details", "dir",    "div",       "dl",      "dt",       "embed",    "fieldset",
-        "figcaption", "figure",  "footer", "form",      "frame",   "frameset", "h1",       "h2",
-        "h3",         "h4",      "h5",     "h6",        "head",    "header",   "hgroup",   "hr",
-        "html",       "iframe",  "img",    "input",     "li",      "link",     "listing",  "main",
-        "marquee",    "menu",    "meta",   "nav",       "noembed", "noframes", "noscript", "object",
-        "ol",         "p",       "param",  "plaintext", "pre",     "script",   "search",   "section",
-        "select",     "source",  "style",  "summary",   "table",   "tbody",    "td",       "template",
-        "textarea",   "tfoot",   "th",     "thead",     "title",   "tr",       "track",    "ul",
-        "wbr",        "xmp",
-    });
+    return tags.fromLower(name).isSpecial();
 }
 
 fn isForeignBreakoutTag(name: []const u8) bool {

@@ -1,13 +1,15 @@
 //! WHATWG HTML5 Living Standard Serializer (§13.3).
-//! Provides `serializeDocument`, `outerHtml`, and `innerHtml`.
+//! High-throughput serializer using O(1) `TagId` flags and 16-byte SIMD
+//! chunked escaping (`@Vector(16, u8)`).
 
 const std = @import("std");
 const dom = @import("dom.zig");
-const tree_builder = @import("tree_builder.zig");
 const limits = @import("limits.zig");
 
 pub const Document = dom.Document;
 pub const Node = dom.Node;
+
+const Vec16 = @Vector(16, u8);
 
 pub fn serializeDocument(allocator: std.mem.Allocator, doc: *const Document) ![]u8 {
     return innerHtml(allocator, doc.root);
@@ -16,6 +18,7 @@ pub fn serializeDocument(allocator: std.mem.Allocator, doc: *const Document) ![]
 pub fn outerHtml(allocator: std.mem.Allocator, node: *const Node) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, 4096);
     try writeNode(&out, allocator, node, 0);
     return out.toOwnedSlice(allocator);
 }
@@ -23,6 +26,7 @@ pub fn outerHtml(allocator: std.mem.Allocator, node: *const Node) ![]u8 {
 pub fn innerHtml(allocator: std.mem.Allocator, node: *const Node) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, 4096);
     const parent = if (node.template_content) |tc| tc else node;
     var cur = parent.first_child;
     while (cur) |child| {
@@ -54,7 +58,10 @@ fn writeNode(out: *std.ArrayList(u8), alloc: std.mem.Allocator, node: *const Nod
             try out.appendSlice(alloc, "-->");
         },
         .text => {
-            const raw_parent = if (node.parent) |p| isRawTextElement(p) else false;
+            const raw_parent = if (node.parent) |p|
+                (p.kind == .element and p.namespace == .html and p.tag_id.isRawText())
+            else
+                false;
             if (raw_parent) {
                 try out.appendSlice(alloc, node.data);
             } else {
@@ -62,18 +69,21 @@ fn writeNode(out: *std.ArrayList(u8), alloc: std.mem.Allocator, node: *const Nod
             }
         },
         .element => {
-            try out.append(alloc, '<');
-            try out.appendSlice(alloc, node.tag_name);
+            try out.ensureUnusedCapacity(alloc, node.tag_name.len + 2);
+            out.appendAssumeCapacity('<');
+            out.appendSliceAssumeCapacity(node.tag_name);
+
             for (node.attrs.items) |a| {
-                try out.append(alloc, ' ');
-                try out.appendSlice(alloc, a.name);
-                try out.appendSlice(alloc, "=\"");
+                try out.ensureUnusedCapacity(alloc, a.name.len + 4);
+                out.appendAssumeCapacity(' ');
+                out.appendSliceAssumeCapacity(a.name);
+                out.appendSliceAssumeCapacity("=\"");
                 try appendEscapedAttr(out, alloc, a.value);
                 try out.append(alloc, '"');
             }
             try out.append(alloc, '>');
 
-            if (node.namespace == .html and tree_builder.isVoidTag(node.tag_name)) {
+            if (node.namespace == .html and node.tag_id.isVoid()) {
                 return;
             }
 
@@ -84,63 +94,101 @@ fn writeNode(out: *std.ArrayList(u8), alloc: std.mem.Allocator, node: *const Nod
                 cur = child.next_sibling;
             }
 
-            try out.appendSlice(alloc, "</");
-            try out.appendSlice(alloc, node.tag_name);
-            try out.append(alloc, '>');
+            try out.ensureUnusedCapacity(alloc, node.tag_name.len + 3);
+            out.appendSliceAssumeCapacity("</");
+            out.appendSliceAssumeCapacity(node.tag_name);
+            out.appendAssumeCapacity('>');
         },
     }
 }
 
-fn isRawTextElement(p: *const Node) bool {
-    if (p.kind != .element or p.namespace != .html) return false;
-    const raw_tags = [_][]const u8{
-        "style", "script", "xmp", "iframe", "noembed", "noframes", "plaintext",
-    };
-    for (raw_tags) |t| {
-        if (std.mem.eql(u8, p.tag_name, t)) return true;
-    }
-    return false;
-}
-
 fn appendEscapedText(out: *std.ArrayList(u8), alloc: std.mem.Allocator, s: []const u8) !void {
+    const v_amp: Vec16 = @splat('&');
+    const v_lt: Vec16 = @splat('<');
+    const v_gt: Vec16 = @splat('>');
+    const v_c2: Vec16 = @splat(0xC2);
+
+    var start: usize = 0;
     var i: usize = 0;
     while (i < s.len) {
+        // SIMD 16-byte scan for '&', '<', '>', 0xC2
+        while (i + 16 <= s.len) {
+            const chunk: Vec16 = s[i..][0..16].*;
+            const mask: u16 = @bitCast((chunk == v_amp) | (chunk == v_lt) | (chunk == v_gt) | (chunk == v_c2));
+            if (mask != 0) {
+                i += @ctz(mask);
+                break;
+            }
+            i += 16;
+        }
+        if (i >= s.len) break;
+
         const c = s[i];
         if (c == '&') {
+            if (i > start) try out.appendSlice(alloc, s[start..i]);
             try out.appendSlice(alloc, "&amp;");
             i += 1;
+            start = i;
         } else if (c == '<') {
+            if (i > start) try out.appendSlice(alloc, s[start..i]);
             try out.appendSlice(alloc, "&lt;");
             i += 1;
+            start = i;
         } else if (c == '>') {
+            if (i > start) try out.appendSlice(alloc, s[start..i]);
             try out.appendSlice(alloc, "&gt;");
             i += 1;
+            start = i;
         } else if (c == 0xC2 and i + 1 < s.len and s[i + 1] == 0xA0) {
+            if (i > start) try out.appendSlice(alloc, s[start..i]);
             try out.appendSlice(alloc, "&nbsp;");
             i += 2;
+            start = i;
         } else {
-            try out.append(alloc, c);
             i += 1;
         }
     }
+    if (start < s.len) try out.appendSlice(alloc, s[start..]);
 }
 
 fn appendEscapedAttr(out: *std.ArrayList(u8), alloc: std.mem.Allocator, s: []const u8) !void {
+    const v_amp: Vec16 = @splat('&');
+    const v_quot: Vec16 = @splat('"');
+    const v_c2: Vec16 = @splat(0xC2);
+
+    var start: usize = 0;
     var i: usize = 0;
     while (i < s.len) {
+        while (i + 16 <= s.len) {
+            const chunk: Vec16 = s[i..][0..16].*;
+            const mask: u16 = @bitCast((chunk == v_amp) | (chunk == v_quot) | (chunk == v_c2));
+            if (mask != 0) {
+                i += @ctz(mask);
+                break;
+            }
+            i += 16;
+        }
+        if (i >= s.len) break;
+
         const c = s[i];
         if (c == '&') {
+            if (i > start) try out.appendSlice(alloc, s[start..i]);
             try out.appendSlice(alloc, "&amp;");
             i += 1;
+            start = i;
         } else if (c == '"') {
+            if (i > start) try out.appendSlice(alloc, s[start..i]);
             try out.appendSlice(alloc, "&quot;");
             i += 1;
+            start = i;
         } else if (c == 0xC2 and i + 1 < s.len and s[i + 1] == 0xA0) {
+            if (i > start) try out.appendSlice(alloc, s[start..i]);
             try out.appendSlice(alloc, "&nbsp;");
             i += 2;
+            start = i;
         } else {
-            try out.append(alloc, c);
             i += 1;
         }
     }
+    if (start < s.len) try out.appendSlice(alloc, s[start..]);
 }
