@@ -16,7 +16,7 @@ extern "C" {
 
 #define ZHTML_VERSION_MAJOR 0
 #define ZHTML_VERSION_MINOR 1
-#define ZHTML_VERSION_PATCH 0
+#define ZHTML_VERSION_PATCH 1
 
 typedef struct zhtml_document zhtml_document;
 typedef struct zhtml_node zhtml_node;
@@ -109,6 +109,19 @@ void zhtml_string_destroy(char *ptr, size_t len);
 
 /* Zero-allocation DOM vtable compatible 1:1 with zcss_dom_vtable */
 const zhtml_dom_vtable *zhtml_get_dom_vtable(void);
+
+/* DOM Mutation API (nodes live in doc's arena until zhtml_document_destroy) */
+zhtml_node *zhtml_document_create_element(zhtml_document *doc, const char *tag, size_t tag_len, zhtml_namespace ns);
+zhtml_node *zhtml_document_create_text(zhtml_document *doc, const char *text, size_t text_len);
+zhtml_node *zhtml_document_create_comment(zhtml_document *doc, const char *text, size_t text_len);
+zhtml_node *zhtml_document_clone_node(zhtml_document *doc, const zhtml_node *node, int deep);
+zhtml_status zhtml_node_append_child(zhtml_node *parent, zhtml_node *child);
+zhtml_status zhtml_node_insert_before(zhtml_node *parent, zhtml_node *child, zhtml_node *ref);
+zhtml_status zhtml_node_remove_child(zhtml_node *parent, zhtml_node *child);
+zhtml_status zhtml_node_set_attribute(zhtml_document *doc, zhtml_node *node, const char *name, size_t name_len, const char *val, size_t val_len);
+int zhtml_node_remove_attribute(zhtml_node *node, const char *name, size_t name_len);
+zhtml_status zhtml_node_set_text_content(zhtml_document *doc, zhtml_node *node, const char *text, size_t text_len);
+zhtml_status zhtml_node_set_inner_html(zhtml_document *doc, zhtml_node *node, const char *html, size_t html_len);
 
 #ifdef __cplusplus
 }

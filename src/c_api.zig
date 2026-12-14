@@ -232,3 +232,142 @@ export fn zhtml_string_destroy(ptr: ?[*]u8, len: usize) callconv(.c) void {
 export fn zhtml_get_dom_vtable() callconv(.c) *const DomVTable {
     return &zhtml.dom_vtable.default_vtable;
 }
+
+// --- DOM Mutation C-ABI ---
+export fn zhtml_document_create_element(
+    doc: ?*DocHandle,
+    tag_ptr: ?[*]const u8,
+    tag_len: usize,
+    ns: c_int,
+) callconv(.c) ?*zhtml.Node {
+    const h = doc orelse return null;
+    const tp = tag_ptr orelse return null;
+    const ns_enum: zhtml.Namespace = switch (ns) {
+        1 => .svg,
+        2 => .mathml,
+        else => .html,
+    };
+    return h.doc.createElement(tp[0..tag_len], ns_enum) catch null;
+}
+
+export fn zhtml_document_create_text(
+    doc: ?*DocHandle,
+    text_ptr: ?[*]const u8,
+    text_len: usize,
+) callconv(.c) ?*zhtml.Node {
+    const h = doc orelse return null;
+    const s: []const u8 = if (text_ptr) |p| p[0..text_len] else "";
+    return h.doc.createText(s) catch null;
+}
+
+export fn zhtml_document_create_comment(
+    doc: ?*DocHandle,
+    text_ptr: ?[*]const u8,
+    text_len: usize,
+) callconv(.c) ?*zhtml.Node {
+    const h = doc orelse return null;
+    const s: []const u8 = if (text_ptr) |p| p[0..text_len] else "";
+    return h.doc.createComment(s) catch null;
+}
+
+export fn zhtml_document_clone_node(
+    doc: ?*DocHandle,
+    node: ?*const zhtml.Node,
+    deep: c_int,
+) callconv(.c) ?*zhtml.Node {
+    const h = doc orelse return null;
+    const n = node orelse return null;
+    return h.doc.cloneNode(n, deep != 0) catch null;
+}
+
+export fn zhtml_node_append_child(parent: ?*zhtml.Node, child: ?*zhtml.Node) callconv(.c) c_int {
+    const p = parent orelse return 1;
+    const c = child orelse return 1;
+    p.appendChild(c);
+    return 0;
+}
+
+export fn zhtml_node_insert_before(
+    parent: ?*zhtml.Node,
+    child: ?*zhtml.Node,
+    ref: ?*zhtml.Node,
+) callconv(.c) c_int {
+    const p = parent orelse return 1;
+    const c = child orelse return 1;
+    p.insertBefore(c, ref);
+    return 0;
+}
+
+export fn zhtml_node_remove_child(parent: ?*zhtml.Node, child: ?*zhtml.Node) callconv(.c) c_int {
+    const p = parent orelse return 1;
+    const c = child orelse return 1;
+    p.removeChild(c);
+    return 0;
+}
+
+export fn zhtml_node_set_attribute(
+    doc: ?*DocHandle,
+    node: ?*zhtml.Node,
+    name_ptr: ?[*]const u8,
+    name_len: usize,
+    val_ptr: ?[*]const u8,
+    val_len: usize,
+) callconv(.c) c_int {
+    const h = doc orelse return 1;
+    const n = node orelse return 1;
+    const np = name_ptr orelse return 1;
+    const val: []const u8 = if (val_ptr) |vp| vp[0..val_len] else "";
+    n.setAttribute(&h.doc, np[0..name_len], val) catch return 2;
+    return 0;
+}
+
+export fn zhtml_node_remove_attribute(
+    node: ?*zhtml.Node,
+    name_ptr: ?[*]const u8,
+    name_len: usize,
+) callconv(.c) c_int {
+    const n = node orelse return 0;
+    const np = name_ptr orelse return 0;
+    return if (n.removeAttribute(np[0..name_len])) 1 else 0;
+}
+
+export fn zhtml_node_set_text_content(
+    doc: ?*DocHandle,
+    node: ?*zhtml.Node,
+    text_ptr: ?[*]const u8,
+    text_len: usize,
+) callconv(.c) c_int {
+    const h = doc orelse return 1;
+    const n = node orelse return 1;
+    const txt: []const u8 = if (text_ptr) |p| p[0..text_len] else "";
+    h.doc.setTextContent(n, txt) catch return 2;
+    return 0;
+}
+
+export fn zhtml_node_set_inner_html(
+    doc: ?*DocHandle,
+    node: ?*zhtml.Node,
+    html_ptr: ?[*]const u8,
+    html_len: usize,
+) callconv(.c) c_int {
+    const h = doc orelse return 1;
+    const n = node orelse return 1;
+    const src: []const u8 = if (html_ptr) |p| p[0..html_len] else "";
+    const ctx_tag = if (n.kind == .element and n.tag_name.len > 0) n.tag_name else "div";
+
+    var frag = zhtml.parseFragment(gpa, src, ctx_tag) catch return 2;
+    defer frag.deinit();
+
+    const target = if (n.template_content) |tc| tc else n;
+    zhtml.Document.clearChildren(target);
+
+    if (frag.html) |frag_root| {
+        var cur = frag_root.first_child;
+        while (cur) |ch| {
+            const cloned = h.doc.cloneNode(ch, true) catch return 2;
+            target.appendChild(cloned);
+            cur = ch.next_sibling;
+        }
+    }
+    return 0;
+}

@@ -384,6 +384,51 @@ pub const Document = struct {
     pub fn getElementById(self: *const Document, target_id: []const u8) ?*const Node {
         return self.root.getElementById(target_id);
     }
+
+    pub fn cloneNode(self: *Document, src: *const Node, deep: bool) !*Node {
+        return self.cloneNodeDepth(src, deep, 0);
+    }
+
+    fn cloneNodeDepth(self: *Document, src: *const Node, deep: bool, depth: usize) !*Node {
+        const alloc = self.allocator();
+        const copy = try alloc.create(Node);
+        copy.* = .{
+            .kind = src.kind,
+            .namespace = src.namespace,
+            .tag_name = if (src.tag_name.len > 0) try alloc.dupe(u8, src.tag_name) else "",
+            .data = if (src.data.len > 0) try alloc.dupe(u8, src.data) else "",
+            .system_id = if (src.system_id.len > 0) try alloc.dupe(u8, src.system_id) else "",
+        };
+        for (src.attrs.items) |a| {
+            try copy.attrs.append(alloc, .{
+                .name = try alloc.dupe(u8, a.name),
+                .value = try alloc.dupe(u8, a.value),
+            });
+        }
+        if (deep and depth < limits.MAX_TREE_DEPTH) {
+            var cur = src.first_child;
+            while (cur) |ch| {
+                const ch_copy = try self.cloneNodeDepth(ch, true, depth + 1);
+                copy.appendChild(ch_copy);
+                cur = ch.next_sibling;
+            }
+        }
+        return copy;
+    }
+
+    pub fn clearChildren(node: *Node) void {
+        while (node.first_child) |ch| {
+            node.removeChild(ch);
+        }
+    }
+
+    pub fn setTextContent(self: *Document, node: *Node, text: []const u8) !void {
+        clearChildren(node);
+        if (text.len > 0) {
+            const tn = try self.createText(text);
+            node.appendChild(tn);
+        }
+    }
 };
 
 fn isAsciiWs(c: u8) bool {

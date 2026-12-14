@@ -26,5 +26,5 @@ pub const outerHtml = serializer.outerHtml;
 pub const innerHtml = serializer.innerHtml;
 pub const domVTable = dom_vtable.domVTable;
 
-pub const version = "0.1.0";
+pub const version = "0.1.1";
 pub const abi_version: u32 = 1;
